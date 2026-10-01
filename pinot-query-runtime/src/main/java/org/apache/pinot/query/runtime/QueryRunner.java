@@ -460,7 +460,8 @@ public class QueryRunner {
     }
   }
 
-  private Map<String, String> consolidateMetadata(Map<String, String> customProperties,
+  @VisibleForTesting
+  Map<String, String> consolidateMetadata(Map<String, String> customProperties,
       Map<String, String> requestMetadata) {
     Map<String, String> opChainMetadata = new HashMap<>();
     // 1. put all request level metadata
@@ -471,6 +472,8 @@ public class QueryRunner {
     if (_numGroupsWarningLimit != null) {
       opChainMetadata.put(QueryOptionKey.NUM_GROUPS_WARNING_LIMIT, Integer.toString(_numGroupsWarningLimit));
     }
+    // Keep production spill disabled until the server-owned configuration is wired in.
+    opChainMetadata.put(QueryOptionKey.MSE_AGGREGATION_SPILL_ENABLED, "false");
     // 4. add all overrides from config if anything is still empty.
     Integer numGroupsLimit = QueryOptionsUtils.getNumGroupsLimit(opChainMetadata);
     if (numGroupsLimit == null) {

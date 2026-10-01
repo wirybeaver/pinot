@@ -20,12 +20,14 @@ package org.apache.pinot.query.runtime.operator;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
 import org.apache.calcite.rel.RelFieldCollation;
+import org.apache.commons.lang3.ArrayUtils;
 import org.apache.pinot.calcite.rel.hint.PinotHintOptions;
 import org.apache.pinot.common.datablock.DataBlock;
 import org.apache.pinot.common.datatable.StatMap;
@@ -54,6 +56,7 @@ import org.apache.pinot.query.runtime.blocks.RowHeapDataBlock;
 import org.apache.pinot.query.runtime.blocks.SuccessMseBlock;
 import org.apache.pinot.query.runtime.plan.OpChainExecutionContext;
 import org.apache.pinot.spi.exception.QueryErrorCode;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.CommonConstants.Server;
 import org.roaringbitmap.RoaringBitmap;
 import org.slf4j.Logger;
@@ -66,6 +69,7 @@ import org.slf4j.LoggerFactory;
 public class AggregateOperator extends MultiStageOperator {
   private static final Logger LOGGER = LoggerFactory.getLogger(AggregateOperator.class);
   private static final String EXPLAIN_NAME = "AGGREGATE_OPERATOR";
+  private static final int SPILL_CHECK_ROWS = 1024;
   private static final CountAggregationFunction COUNT_STAR_AGG_FUNCTION =
       new CountAggregationFunction(List.of(ExpressionContext.forIdentifier("*")), false);
 
@@ -76,6 +80,8 @@ public class AggregateOperator extends MultiStageOperator {
   /// that releasing an executor cannot change the mode.
   private final boolean _isGroupBy;
   @Nullable
+  private final SpillState _spill;
+  @Nullable
   private MultistageAggregationExecutor _aggregationExecutor;
   @Nullable
   private MultistageGroupByExecutor _groupByExecutor;
@@ -84,6 +90,7 @@ public class AggregateOperator extends MultiStageOperator {
   private MseBlock.Eos _eosBlock;
   private final StatMap<StatKey> _statMap = new StatMap<>(StatKey.class);
 
+  private final int _numGroupsLimit;
   private final boolean _errorOnNumGroupsLimit;
 
   // trimming - related members
@@ -92,7 +99,7 @@ public class AggregateOperator extends MultiStageOperator {
   private final List<RelFieldCollation> _collations;
 
   public AggregateOperator(OpChainExecutionContext context, MultiStageOperator input, AggregateNode node) {
-    this(context, input, node, new int[0]);
+    this(context, input, node, ArrayUtils.EMPTY_INT_ARRAY);
   }
 
   @VisibleForTesting
@@ -145,23 +152,32 @@ public class AggregateOperator extends MultiStageOperator {
     _groupTrimSize = groupTrimSize;
     _collations = trimCollations;
 
-    _errorOnNumGroupsLimit = getErrorOnNumGroupsLimit(node.getNodeHint(), context.getOpChainMetadata());
-
-    // Initialize the appropriate executor.
-    AggregateNode.AggType aggType = node.getAggType();
-    boolean leafReturnFinalResult = node.isLeafReturnFinalResult();
+    Map<String, String> metadata = context.getOpChainMetadata();
+    PlanNode.NodeHint hint = node.getNodeHint();
+    _errorOnNumGroupsLimit = getErrorOnNumGroupsLimit(hint, metadata);
     _isGroupBy = !groupKeys.isEmpty();
     if (!_isGroupBy) {
-      _aggregationExecutor =
-          new MultistageAggregationExecutor(_aggFunctions, filterArgIds, maxFilterArgId, aggType, leafReturnFinalResult,
-              _resultSchema);
-      _groupByExecutor = null;
+      _spill = null;
+      _numGroupsLimit = Integer.MAX_VALUE;
+      _aggregationExecutor = new MultistageAggregationExecutor(_aggFunctions, filterArgIds, maxFilterArgId,
+          node.getAggType(), node.isLeafReturnFinalResult(), _resultSchema);
+      return;
+    }
+
+    int[] groupKeyIds = getGroupKeyIds(groupKeys);
+    // Stage 0 can run inlined aggregates on the broker, where metadata comes directly from the request.
+    boolean spillEligible = context.getStageId() != 0 && mvKeyIndexes.length == 0 && !node.isLeafReturnFinalResult()
+        && groupTrimSize == Integer.MAX_VALUE && QueryOptionsUtils.isMSEAggregationSpillEnabled(metadata);
+    Long budget = spillEligible ? QueryOptionsUtils.getMSEAggregationSpillMaxMemoryBytes(metadata) : null;
+    if (budget == null) {
+      _spill = null;
+      _groupByExecutor = new MultistageGroupByExecutor(groupKeyIds, mvKeyIndexes, _aggFunctions, filterArgIds,
+          maxFilterArgId, node.getAggType(), node.isLeafReturnFinalResult(), _resultSchema, metadata, hint);
+      _numGroupsLimit = _groupByExecutor.getNumGroupsLimit();
     } else {
-      _groupByExecutor =
-          new MultistageGroupByExecutor(getGroupKeyIds(groupKeys), mvKeyIndexes, _aggFunctions, filterArgIds,
-              maxFilterArgId, aggType, leafReturnFinalResult, _resultSchema, context.getOpChainMetadata(),
-              node.getNodeHint());
-      _aggregationExecutor = null;
+      _spill = new SpillState(groupKeyIds, filterArgIds, maxFilterArgId, node.getAggType(), hint, budget);
+      _groupByExecutor = _spill.newInputExecutor();
+      _numGroupsLimit = MultistageGroupByExecutor.getNumGroupsLimit(metadata, hint, Integer.MAX_VALUE);
     }
   }
 
@@ -214,27 +230,40 @@ public class AggregateOperator extends MultiStageOperator {
   }
 
   @Override
-  protected MseBlock getNextBlock() {
-    if (_eosBlock != null) {
-      return _eosBlock;
-    }
-    MseBlock.Eos finalBlock = _isGroupBy ? consumeGroupBy() : consumeAggregation();
-    _eosBlock = finalBlock;
-
-    if (finalBlock.isError()) {
-      // The upstream failed, so no result will ever be produced from what we accumulated: drop it right away instead
-      // of waiting for close()/cancel().
+  protected MseBlock getNextBlock()
+      throws Exception {
+    try {
+      return getNextBlockInternal();
+    } catch (Exception e) {
       releaseBuffers();
-      return finalBlock;
+      throw e;
     }
-    MseBlock mseBlock = produceAggregatedBlock();
-    releaseBuffers();
-    return mseBlock;
   }
 
-  /// Drops the executors, and with them the group-by hash maps and the aggregate result holders they own. Marks the
-  /// operator finished at the same time, so that a later [#getNextBlock()] returns the cached end of stream instead
-  /// of trying to consume the input again with a dropped executor.
+  private MseBlock getNextBlockInternal() {
+    if (_eosBlock != null) {
+      return hasSpilled() ? _spill.nextBlock() : _eosBlock;
+    }
+    if (_spill != null) {
+      _eosBlock = _spill.consumeInput();
+    } else {
+      _eosBlock = _isGroupBy ? consumeGroupBy() : consumeAggregation();
+    }
+    if (_eosBlock.isError()) {
+      releaseBuffers();
+      return _eosBlock;
+    }
+    if (hasSpilled()) {
+      _spill.spillCurrentGroups();
+      _groupByExecutor = null;
+      return _spill.nextBlock();
+    }
+    MseBlock block = produceAggregatedBlock();
+    releaseBuffers();
+    return block;
+  }
+
+  /// Releases aggregation buffers and spill files on every terminal path without changing already-emitted rows.
   @Override
   protected void releaseBuffers() {
     _aggregationExecutor = null;
@@ -242,11 +271,18 @@ public class AggregateOperator extends MultiStageOperator {
     if (_eosBlock == null) {
       _eosBlock = SuccessMseBlock.INSTANCE;
     }
+    if (_spill != null) {
+      _spill.close();
+    }
   }
 
   @Override
   protected boolean hasBufferedState() {
-    return _aggregationExecutor != null || _groupByExecutor != null;
+    return _aggregationExecutor != null || _groupByExecutor != null || hasSpilled();
+  }
+
+  private boolean hasSpilled() {
+    return _spill != null && _spill._manager != null;
   }
 
   private MseBlock produceAggregatedBlock() {
@@ -261,37 +297,32 @@ public class AggregateOperator extends MultiStageOperator {
       if (_collations != null) {
         rows = _groupByExecutor.getResult(_collations, _groupTrimSize);
       } else {
-        rows = _groupByExecutor.getResult(_groupTrimSize);
+        rows = _groupByExecutor.getResult(Math.min(_groupTrimSize, _numGroupsLimit));
       }
       recordApproximatedResult();
 
-      // Record stat before we check for limit so we can propagate to query response
-      _statMap.merge(StatKey.NUM_GROUPS, _groupByExecutor.getNumGroups());
-
-      if (rows.isEmpty()) {
-        return _eosBlock;
-      } else {
-        MseBlock dataBlock = new RowHeapDataBlock(rows, _resultSchema, _aggFunctions);
-        if (_groupByExecutor.getRowsProcessed() > _groupTrimSize) {
-          _statMap.merge(StatKey.GROUPS_TRIMMED, true);
-        }
-
-        if (_groupByExecutor.isNumGroupsLimitReached()) {
-          if (_errorOnNumGroupsLimit) {
-            throw QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED.asException(
-                "NUM_GROUPS_LIMIT has been reached at: " + _operatorId);
-          } else {
-            _statMap.merge(StatKey.NUM_GROUPS_LIMIT_REACHED, true);
-            _input.earlyTerminate();
-          }
-        }
-        if (_groupByExecutor.getNumGroups() >= _groupByExecutor.getNumGroupsWarningLimit()) {
-          LOGGER.warn("numGroups reached warning limit: {} (actual: {})", _groupByExecutor.getNumGroupsWarningLimit(),
-              _groupByExecutor.getNumGroups());
-          _statMap.merge(StatKey.NUM_GROUPS_WARNING_LIMIT_REACHED, true);
-        }
-        return dataBlock;
+      recordGroupCount(_groupByExecutor, Math.min(_groupByExecutor.getNumGroups(), _numGroupsLimit));
+      if (_groupByExecutor.getRowsProcessed() > _groupTrimSize) {
+        _statMap.merge(StatKey.GROUPS_TRIMMED, true);
       }
+      return rows.isEmpty() ? _eosBlock : new RowHeapDataBlock(rows, _resultSchema, _aggFunctions);
+    }
+  }
+
+  private void recordGroupCount(MultistageGroupByExecutor executor, int numGroups) {
+    _statMap.merge(StatKey.NUM_GROUPS, numGroups);
+    if (numGroups >= _numGroupsLimit) {
+      if (_errorOnNumGroupsLimit) {
+        throw QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED.asException(
+            "NUM_GROUPS_LIMIT has been reached at: " + _operatorId);
+      }
+      _statMap.merge(StatKey.NUM_GROUPS_LIMIT_REACHED, true);
+      _input.earlyTerminate();
+    }
+    if (numGroups >= executor.getNumGroupsWarningLimit()
+        && !_statMap.getBoolean(StatKey.NUM_GROUPS_WARNING_LIMIT_REACHED)) {
+      LOGGER.warn("numGroups reached warning limit: {} (actual: {})", executor.getNumGroupsWarningLimit(), numGroups);
+      _statMap.merge(StatKey.NUM_GROUPS_WARNING_LIMIT_REACHED, true);
     }
   }
 
@@ -546,7 +577,10 @@ public class AggregateOperator extends MultiStageOperator {
     GC_TIME_MS(StatMap.Type.LONG),
     /// Whether a function that can answer exactly returned an approximate final result, for example a SMART function
     /// that switched to a sketch.
-    APPROXIMATED_RESULT(StatMap.Type.BOOLEAN);
+    APPROXIMATED_RESULT(StatMap.Type.BOOLEAN),
+    SPILL_COUNT(StatMap.Type.LONG),
+    SPILLED_ROWS(StatMap.Type.LONG),
+    SPILLED_BYTES(StatMap.Type.LONG);
 
     private final StatMap.Type _type;
 
@@ -563,5 +597,155 @@ public class AggregateOperator extends MultiStageOperator {
   @VisibleForTesting
   int getGroupTrimSize() {
     return _groupTrimSize;
+  }
+
+  @Override
+  protected void earlyTerminate() {
+    // A downstream LIMIT still drains to EOS. Check the remaining partitions for a strict group limit.
+    if (_spill != null
+        && (!_errorOnNumGroupsLimit || _numGroupsLimit == Integer.MAX_VALUE || _spill._manager == null)) {
+      releaseBuffers();
+    }
+    super.earlyTerminate();
+  }
+
+  /// Only operators with an active memory budget retain the state needed to rebuild tables and restore partitions.
+  /// Accessed by the operator thread.
+  private final class SpillState {
+    private final int[] _groupKeyIds;
+    private final int[] _filterArgIds;
+    private final int _maxFilterArgId;
+    private final AggregateNode.AggType _aggType;
+    private final PlanNode.NodeHint _hint;
+    private final Map<String, String> _metadata = _context.getOpChainMetadata();
+    private final long _budget;
+    private final int _partitions;
+    @Nullable
+    private AggregationSpillManager _manager;
+    private int _nextPartition;
+    private int _numRestoredGroups;
+
+    private SpillState(int[] groupKeyIds, int[] filterArgIds, int maxFilterArgId, AggregateNode.AggType aggType,
+        PlanNode.NodeHint hint, long budget) {
+      _groupKeyIds = groupKeyIds;
+      _filterArgIds = filterArgIds;
+      _maxFilterArgId = maxFilterArgId;
+      _aggType = aggType;
+      _hint = hint;
+      _budget = budget;
+      Integer partitions = QueryOptionsUtils.getMSEAggregationSpillPartitions(_metadata);
+      _partitions = partitions != null ? partitions : Server.DEFAULT_MSE_AGGREGATION_SPILL_PARTITIONS;
+    }
+
+    private MultistageGroupByExecutor newInputExecutor() {
+      return new MultistageGroupByExecutor(_groupKeyIds, ArrayUtils.EMPTY_INT_ARRAY, _aggFunctions, _filterArgIds,
+          _maxFilterArgId, _aggType, false, _resultSchema, _metadata, _hint, Integer.MAX_VALUE, _budget);
+    }
+
+    private MultistageGroupByExecutor newMergeExecutor() {
+      AggregateNode.AggType mergeAggType =
+          _aggType.isOutputIntermediateFormat() ? AggregateNode.AggType.INTERMEDIATE : AggregateNode.AggType.FINAL;
+      int[] spillGroupKeyIds = new int[_groupKeyIds.length];
+      for (int i = 0; i < spillGroupKeyIds.length; i++) {
+        spillGroupKeyIds[i] = i;
+      }
+      return new MultistageGroupByExecutor(spillGroupKeyIds, ArrayUtils.EMPTY_INT_ARRAY, _aggFunctions, _filterArgIds,
+          _maxFilterArgId, mergeAggType, false, _resultSchema, _metadata, _hint, Integer.MAX_VALUE, 0);
+    }
+
+    private MseBlock.Eos consumeInput() {
+      assert _groupByExecutor != null;
+      MseBlock block = _input.nextBlock();
+      while (block.isData()) {
+        MseBlock.Data data = (MseBlock.Data) block;
+        if (data.getNumRows() > SPILL_CHECK_ROWS) {
+          // Check the budget within large blocks, even when all rows update the same group.
+          int start = 0;
+          while (start < data.getNumRows()) {
+            int end = start + Math.min(SPILL_CHECK_ROWS, data.getNumRows() - start);
+            _groupByExecutor.processBlockRange(data, start, end);
+            spillIfNeeded();
+            checkTerminationAndSampleUsage();
+            start = end;
+          }
+        } else {
+          _groupByExecutor.processBlock(data);
+          spillIfNeeded();
+        }
+        checkTerminationAndSampleUsage();
+        block = _input.nextBlock();
+      }
+      return (MseBlock.Eos) block;
+    }
+
+    private void spillIfNeeded() {
+      if (_groupByExecutor.shouldSpill()) {
+        spillCurrentGroups();
+        _groupByExecutor = newInputExecutor();
+      }
+    }
+
+    private void spillCurrentGroups() {
+      assert _groupByExecutor != null;
+      if (_groupByExecutor.getNumGroups() == 0) {
+        return;
+      }
+      if (_manager == null) {
+        // QueryRunner supplies the spill directory and JVM-wide disk budget.
+        Path spillRoot = Path.of(_metadata.get(QueryOptionKey.MSE_AGGREGATION_SPILL_DIR));
+        long maxDiskBytes = Long.parseLong(_metadata.get(QueryOptionKey.MSE_AGGREGATION_SPILL_MAX_DISK_BYTES));
+        _manager = new AggregationSpillManager(_partitions, _groupKeyIds.length,
+            _groupByExecutor.getSpillSchema(), _aggFunctions, spillRoot, maxDiskBytes);
+      }
+      AggregationSpillManager.SpillResult spillResult =
+          _manager.spill(_groupByExecutor.getIntermediateResultIterator());
+      _statMap.merge(StatKey.SPILL_COUNT, 1L);
+      _statMap.merge(StatKey.SPILLED_ROWS, spillResult.rows());
+      _statMap.merge(StatKey.SPILLED_BYTES, spillResult.bytes());
+    }
+
+    @Nullable
+    private MseBlock.Data restoreSpillPartition(int partitionId) {
+      assert _manager != null;
+      if (!_manager.hasPartition(partitionId)) {
+        return null;
+      }
+      MultistageGroupByExecutor executor = newMergeExecutor();
+      _manager.consumePartition(partitionId, executor::processSpillBlock);
+      int remainingGroups = _numGroupsLimit - _numRestoredGroups;
+      _numRestoredGroups += Math.min(remainingGroups, executor.getNumGroups());
+      recordGroupCount(executor, _numRestoredGroups);
+      if (_isEarlyTerminated) {
+        return null;
+      }
+      List<Object[]> rows = executor.getResult(remainingGroups);
+      recordApproximatedResult();
+      return new RowHeapDataBlock(rows, _resultSchema, _aggFunctions);
+    }
+
+    private MseBlock nextBlock() {
+      while (_nextPartition < _partitions && _numRestoredGroups < _numGroupsLimit) {
+        MseBlock.Data block = restoreSpillPartition(_nextPartition++);
+        if (block != null) {
+          return block;
+        }
+      }
+      releaseBuffers();
+      assert _eosBlock != null;
+      return _eosBlock;
+    }
+
+    private void close() {
+      _nextPartition = _partitions;
+      if (_manager != null) {
+        try {
+          _manager.close();
+          _manager = null;
+        } catch (RuntimeException e) {
+          // Keep the manager so subsequent close/cancel can retry without replacing a query error.
+          LOGGER.warn("Failed to clean up aggregation spill at {}", _operatorId, e);
+        }
+      }
+    }
   }
 }

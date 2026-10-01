@@ -114,24 +114,24 @@ public class OperatorTestUtil {
   }
 
   public static OpChainExecutionContext getTracingContext() {
-    return getTracingContext(Map.of(CommonConstants.Broker.Request.TRACE, "true"));
+    return getContext(Map.of(CommonConstants.Broker.Request.TRACE, "true"));
   }
 
   public static OpChainExecutionContext getContext(Map<String, String> opChainMetadata) {
-    return getTracingContext(opChainMetadata);
+    return getContext(opChainMetadata, 0);
   }
 
   public static OpChainExecutionContext getNoTracingContext() {
-    return getTracingContext(Map.of());
+    return getContext(Map.of());
   }
 
-  private static OpChainExecutionContext getTracingContext(Map<String, String> opChainMetadata) {
+  public static OpChainExecutionContext getContext(Map<String, String> opChainMetadata, int stageId) {
     MailboxService mailboxService = mock(MailboxService.class);
     when(mailboxService.getHostname()).thenReturn("localhost");
     when(mailboxService.getPort()).thenReturn(1234);
     WorkerMetadata workerMetadata = new WorkerMetadata(0, Map.of(), Map.of());
-    StageMetadata stageMetadata =
-        new StageMetadata(0, List.of(workerMetadata), Map.of(DispatchablePlanFragment.TABLE_NAME_KEY, "testTable"));
+    StageMetadata stageMetadata = new StageMetadata(stageId, List.of(workerMetadata),
+        Map.of(DispatchablePlanFragment.TABLE_NAME_KEY, "testTable"));
     OpChainExecutionContext opChainExecutionContext =
         OpChainExecutionContext.fromQueryContext(mailboxService, opChainMetadata, stageMetadata, workerMetadata, null,
             true, true, QueryExecutionContext.forMseTest());

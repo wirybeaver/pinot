@@ -347,6 +347,17 @@ public class OperatorBufferReleaseTest {
   // ---------------------------------------------------------------------------------------------------------------
 
   @Test
+  public void shouldPropagateUpstreamErrorWhenDrainingInMemoryGroupBy() {
+    givenInputProducesThenFails();
+    AggregateOperator operator = aggregateOperator(List.of(0));
+
+    operator.earlyTerminate();
+
+    assertTrue(operator.nextBlock().isError());
+    assertFalse(operator.hasBufferedState());
+  }
+
+  @Test
   public void shouldReleaseGroupByExecutorOnError() {
     givenInputProducesThenFails();
     AggregateOperator operator = aggregateOperator(List.of(0));

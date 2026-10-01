@@ -18,18 +18,30 @@
  */
 package org.apache.pinot.query.runtime.operator;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
 import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
 import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.calcite.sql.SqlKind;
+import org.apache.commons.io.FileUtils;
 import org.apache.pinot.calcite.rel.hint.PinotHintOptions;
 import org.apache.pinot.common.datatable.StatMap;
+import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.response.broker.BrokerResponseNativeV2;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.apache.pinot.core.query.aggregation.function.AggregationFunction;
+import org.apache.pinot.core.query.aggregation.function.AvgAggregationFunction;
 import org.apache.pinot.query.planner.logical.RexExpression;
 import org.apache.pinot.query.planner.plannode.AggregateNode;
 import org.apache.pinot.query.planner.plannode.AggregateNode.AggType;
@@ -37,10 +49,13 @@ import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.routing.VirtualServerAddress;
 import org.apache.pinot.query.runtime.blocks.ErrorMseBlock;
 import org.apache.pinot.query.runtime.blocks.MseBlock;
+import org.apache.pinot.query.runtime.blocks.RowHeapDataBlock;
 import org.apache.pinot.query.runtime.blocks.SuccessMseBlock;
 import org.apache.pinot.query.runtime.plan.MultiStageQueryStats;
 import org.apache.pinot.query.runtime.plan.OpChainExecutionContext;
+import org.apache.pinot.segment.local.customobject.AvgPair;
 import org.apache.pinot.spi.exception.QueryErrorCode;
+import org.apache.pinot.spi.utils.ByteArray;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.CommonConstants.Server;
 import org.mockito.Mock;
@@ -50,9 +65,12 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.BOOLEAN;
+import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.BYTES;
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.DOUBLE;
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.INT;
+import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.OBJECT;
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.STRING;
+import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.UUID;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -60,18 +78,22 @@ import static org.mockito.MockitoAnnotations.openMocks;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertEqualsNoOrder;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertTrue;
 
 
 public class AggregateOperatorTest {
   private AutoCloseable _mocks;
+  private Path _spillRoot;
   @Mock
   private MultiStageOperator _input;
   @Mock
   private VirtualServerAddress _serverAddress;
 
   @BeforeMethod
-  public void setUp() {
+  public void setUp()
+      throws IOException {
+    _spillRoot = Files.createTempDirectory("aggregate-operator-spill-");
     _mocks = openMocks(this);
     when(_serverAddress.toString()).thenReturn(new VirtualServerAddress("mock", 80, 0).toString());
   }
@@ -79,6 +101,7 @@ public class AggregateOperatorTest {
   @AfterMethod
   public void tearDown()
       throws Exception {
+    FileUtils.deleteDirectory(_spillRoot.toFile());
     _mocks.close();
   }
 
@@ -166,6 +189,437 @@ public class AggregateOperatorTest {
     StatMap<AggregateOperator.StatKey> statMap = OperatorTestUtil.getStatMap(AggregateOperator.StatKey.class, stats);
     assertEquals(statMap.getLong(AggregateOperator.StatKey.NUM_GROUPS), 1,
         "Num groups should equal the number of distinct group keys");
+  }
+
+  @Test
+  public void testGroupBySpillProducesExactResultsAndCleansUp()
+      throws IOException {
+    List<RexExpression.FunctionCall> aggCalls = List.of(getSum(new RexExpression.InputRef(1)));
+    List<Integer> filterArgs = List.of(-1);
+    List<Integer> groupKeys = List.of(0);
+    DataSchema inputSchema = new DataSchema(new String[]{"group", "arg"}, new ColumnDataType[]{INT, DOUBLE});
+    _input = new BlockListMultiStageOperator.Builder(inputSchema)
+        .addRow(1, 1.0)
+        .addRow(2, 2.0)
+        .finishBlock()
+        .addRow(1, 3.0)
+        .addRow(3, 4.0)
+        .finishBlock()
+        .addRow(2, 5.0)
+        .addRow(4, 6.0)
+        .buildWithEos();
+    DataSchema resultSchema = new DataSchema(new String[]{"group", "sum"}, new ColumnDataType[]{INT, DOUBLE});
+    AggregateOperator operator =
+        getOperator(resultSchema, aggCalls, filterArgs, groupKeys, PlanNode.NodeHint.EMPTY, spillOptions(2));
+
+    List<Object[]> resultRows = drainRows(operator);
+
+    resultRows.sort((left, right) -> Integer.compare((int) left[0], (int) right[0]));
+    assertEquals(resultRows.size(), 4);
+    assertEquals(resultRows.get(0), new Object[]{1, 4.0});
+    assertEquals(resultRows.get(1), new Object[]{2, 7.0});
+    assertEquals(resultRows.get(2), new Object[]{3, 4.0});
+    assertEquals(resultRows.get(3), new Object[]{4, 6.0});
+    assertEquals(spillDirectoryCount(), 0L);
+
+    StatMap<AggregateOperator.StatKey> statMap = operator.copyStatMaps();
+    assertEquals(statMap.getLong(AggregateOperator.StatKey.NUM_GROUPS), 4);
+    assertEquals(statMap.getLong(AggregateOperator.StatKey.SPILL_COUNT), 3);
+    assertEquals(statMap.getLong(AggregateOperator.StatKey.SPILLED_ROWS), 6);
+    assertTrue(statMap.getLong(AggregateOperator.StatKey.SPILLED_BYTES) > 0);
+  }
+
+  @Test
+  public void testByteTriggerSpillsGrowingGroupWithinOneBlock() {
+    DataSchema input = new DataSchema(new String[]{"key", "value"}, new ColumnDataType[]{INT, INT});
+    BlockListMultiStageOperator.Builder builder = new BlockListMultiStageOperator.Builder(input);
+    for (int i = 0; i < 8192; i++) {
+      builder.addRow(1, i);
+    }
+    _input = builder.buildWithEos();
+    Map<String, String> options = new HashMap<>(spillOptions(2));
+    options.put(QueryOptionKey.MSE_AGGREGATION_SPILL_MAX_MEMORY_BYTES, "24576");
+    DataSchema output = new DataSchema(new String[]{"key", "sum", "distinct"},
+        new ColumnDataType[]{INT, DOUBLE, INT});
+    RexExpression.InputRef value = new RexExpression.InputRef(1);
+    AggregateOperator operator = getOperator(output,
+        List.of(getSum(value), new RexExpression.FunctionCall(INT, "DISTINCTCOUNT", List.of(value))),
+        List.of(-1, -1), List.of(0), PlanNode.NodeHint.EMPTY, options);
+
+    List<Object[]> rows = drainRows(operator);
+    assertEquals(rows.size(), 1);
+    assertEquals(rows.get(0), new Object[]{1, 33550336.0, 8192});
+    assertTrue(operator.copyStatMaps().getLong(AggregateOperator.StatKey.SPILL_COUNT) > 1);
+  }
+
+  @Test
+  public void testSpillMergesArrayKeyAcrossRuns() {
+    DataSchema inputSchema = new DataSchema(new String[]{"key", "value"},
+        new ColumnDataType[]{ColumnDataType.STRING_ARRAY, DOUBLE});
+    _input = new BlockListMultiStageOperator.Builder(inputSchema)
+        .addRow(new String[]{"a", "b"}, 1.0)
+        .finishBlock()
+        .addRow(new String[]{"a", "b"}, 2.0)
+        .buildWithEos();
+    DataSchema resultSchema = new DataSchema(new String[]{"key", "sum"},
+        new ColumnDataType[]{ColumnDataType.STRING_ARRAY, DOUBLE});
+    AggregateOperator operator = getOperator(resultSchema, List.of(getSum(new RexExpression.InputRef(1))),
+        List.of(-1), List.of(0), PlanNode.NodeHint.EMPTY, spillOptions(8));
+
+    List<Object[]> rows = drainRows(operator);
+    assertEquals(rows.size(), 1);
+    assertEquals(rows.get(0)[0], new String[]{"a", "b"});
+    assertEquals(rows.get(0)[1], 3.0);
+  }
+
+  @Test
+  public void testDistinctGroupBySpill() {
+    DataSchema inputSchema = new DataSchema(new String[]{"group"}, new ColumnDataType[]{INT});
+    _input = new BlockListMultiStageOperator.Builder(inputSchema)
+        .addRow(1)
+        .finishBlock()
+        .addRow(2)
+        .finishBlock()
+        .addRow(1)
+        .buildWithEos();
+    AggregateOperator operator =
+        getOperator(inputSchema, List.of(), List.of(), List.of(0), PlanNode.NodeHint.EMPTY,
+            spillOptions(Server.DEFAULT_MSE_AGGREGATION_SPILL_PARTITIONS));
+
+    List<Object[]> resultRows = drainRows(operator);
+
+    resultRows.sort((left, right) -> Integer.compare((int) left[0], (int) right[0]));
+    assertEquals(resultRows.size(), 2);
+    assertEquals(resultRows.get(0), new Object[]{1});
+    assertEquals(resultRows.get(1), new Object[]{2});
+  }
+
+  @Test
+  public void testGroupBySpillSupportsCompositeNullKeysAndFilters() {
+    List<RexExpression.FunctionCall> aggCalls = List.of(getSum(new RexExpression.InputRef(2)));
+    DataSchema inputSchema = new DataSchema(new String[]{"group", "subgroup", "arg", "filter"},
+        new ColumnDataType[]{INT, STRING, DOUBLE, BOOLEAN});
+    _input = new BlockListMultiStageOperator.Builder(inputSchema)
+        .addRow(1, null, 1.0, 1)
+        .addRow(1, "x", 10.0, 1)
+        .finishBlock()
+        .addRow(1, null, 2.0, 0)
+        .addRow(1, "x", 5.0, 1)
+        .buildWithEos();
+    DataSchema resultSchema =
+        new DataSchema(new String[]{"group", "subgroup", "sum"}, new ColumnDataType[]{INT, STRING, DOUBLE});
+    AggregateOperator operator =
+        getOperator(resultSchema, aggCalls, List.of(3), List.of(0, 1), PlanNode.NodeHint.EMPTY,
+            spillOptions(Server.MAX_MSE_AGGREGATION_SPILL_PARTITIONS));
+
+    List<Object[]> resultRows = drainRows(operator);
+    resultRows.sort((left, right) -> Boolean.compare(left[1] != null, right[1] != null));
+    assertEquals(resultRows.size(), 2);
+    assertEquals(resultRows.get(0), new Object[]{1, null, 1.0});
+    assertEquals(resultRows.get(1), new Object[]{1, "x", 15.0});
+  }
+
+  @Test
+  public void testSpillPreservesIntermediateAndFinalAggregationModes() {
+    RexExpression.FunctionCall avgCall =
+        new RexExpression.FunctionCall(DOUBLE, SqlKind.AVG.name(), List.of(new RexExpression.InputRef(1)));
+    Map<String, String> spillOptions = spillOptions(2);
+    DataSchema inputSchema = new DataSchema(new String[]{"group", "arg"}, new ColumnDataType[]{INT, DOUBLE});
+    _input = new BlockListMultiStageOperator.Builder(inputSchema)
+        .addRow(1, 1.0)
+        .addRow(2, 10.0)
+        .finishBlock()
+        .addRow(1, 3.0)
+        .addRow(2, 20.0)
+        .buildWithEos();
+    DataSchema intermediateSchema =
+        new DataSchema(new String[]{"group", "avg"}, new ColumnDataType[]{INT, OBJECT});
+
+    AggregateOperator leafOperator =
+        getOperator(intermediateSchema, List.of(avgCall), List.of(-1), List.of(0), AggType.LEAF, spillOptions);
+    _input = new BlockListMultiStageOperator(OperatorTestUtil.getTracingContext(), drainDataBlocks(leafOperator));
+    AggregateOperator intermediateOperator =
+        getOperator(intermediateSchema, List.of(avgCall), List.of(-1), List.of(0), AggType.INTERMEDIATE, spillOptions);
+    _input =
+        new BlockListMultiStageOperator(OperatorTestUtil.getTracingContext(), drainDataBlocks(intermediateOperator));
+    DataSchema finalSchema = new DataSchema(new String[]{"group", "avg"}, new ColumnDataType[]{INT, DOUBLE});
+    AggregateOperator finalOperator =
+        getOperator(finalSchema, List.of(avgCall), List.of(-1), List.of(0), AggType.FINAL, spillOptions);
+
+    List<Object[]> resultRows = drainRows(finalOperator);
+    resultRows.sort((left, right) -> Integer.compare((int) left[0], (int) right[0]));
+    assertEquals(resultRows.size(), 2);
+    assertEquals(resultRows.get(0), new Object[]{1, 2.0});
+    assertEquals(resultRows.get(1), new Object[]{2, 15.0});
+  }
+
+  @Test
+  public void testStrictSpillGroupLimitSurvivesDownstreamLimit()
+      throws IOException {
+    DataSchema schema = new DataSchema(new String[]{"group"}, new ColumnDataType[]{INT});
+    BlockListMultiStageOperator.Builder input = new BlockListMultiStageOperator.Builder(schema);
+    for (int group = 0; group < 32; group++) {
+      input.addRow(group);
+    }
+    _input = input.buildWithEos();
+    Map<String, String> options = new HashMap<>(spillOptions(4));
+    options.put(QueryOptionKey.NUM_GROUPS_LIMIT, "32");
+    options.put(QueryOptionKey.ERROR_ON_NUM_GROUPS_LIMIT, "true");
+    AggregateOperator operator = getOperator(schema, List.of(), List.of(), List.of(0),
+        PlanNode.NodeHint.EMPTY, options);
+    LimitSortOperator limit = new LimitSortOperator(OperatorTestUtil.getTracingContext(), operator, schema, 0, 1, 1);
+
+    assertTrue(limit.nextBlock().isData());
+    MseBlock terminal = limit.nextBlock();
+    assertTrue(terminal.isError());
+    ErrorMseBlock error = (ErrorMseBlock) terminal;
+    assertTrue(error.getErrorMessages().containsKey(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED));
+    assertFalse(operator.hasBufferedState());
+    assertEquals(spillDirectoryCount(), 0L);
+  }
+
+  @Test
+  public void testExplicitGroupLimitCapsOutputWithoutTriggeringSpill() {
+    DataSchema schema = new DataSchema(new String[]{"group", "sum"}, new ColumnDataType[]{INT, DOUBLE});
+    _input = new BlockListMultiStageOperator.Builder(schema)
+        .addRow(1, 10.0).addRow(2, 20.0).addRow(3, 30.0).addRow(4, 40.0).finishBlock()
+        .addRow(3, 1.0).addRow(4, 1.0).addRow(1, 1.0).addRow(2, 1.0).buildWithEos();
+    Map<String, String> options = new HashMap<>(spillOptions(2));
+    options.put(QueryOptionKey.MSE_AGGREGATION_SPILL_MAX_MEMORY_BYTES, "1048576");
+    options.put(QueryOptionKey.NUM_GROUPS_LIMIT, "2");
+    options.put(QueryOptionKey.ERROR_ON_NUM_GROUPS_LIMIT, "false");
+    AggregateOperator operator = getOperator(schema, List.of(getSum(new RexExpression.InputRef(1))),
+        List.of(-1), List.of(0), PlanNode.NodeHint.EMPTY, options);
+
+    List<Object[]> rows = drainRows(operator);
+
+    assertEquals(rows.size(), 2);
+    assertNotEquals(rows.get(0)[0], rows.get(1)[0]);
+    for (Object[] row : rows) {
+      assertEquals(row[1], (int) row[0] * 10.0 + 1.0);
+    }
+    assertEquals(operator.copyStatMaps().getLong(AggregateOperator.StatKey.SPILL_COUNT), 0L);
+    assertTrue(operator.copyStatMaps().getBoolean(AggregateOperator.StatKey.NUM_GROUPS_LIMIT_REACHED));
+  }
+
+  @Test
+  public void testExplicitGroupLimitAfterMergingSerializedBatches() {
+    DataSchema inputSchema = new DataSchema(new String[]{"group", "avg"}, new ColumnDataType[]{INT, OBJECT});
+    DataSchema resultSchema = new DataSchema(new String[]{"group", "avg"}, new ColumnDataType[]{INT, DOUBLE});
+    AggregationFunction<?, ?>[] functions =
+        {new AvgAggregationFunction(List.of(ExpressionContext.forIdentifier("$1")), true)};
+    List<Object[]> input = new ArrayList<>();
+    for (int i = 0; i < 2048; i++) {
+      input.add(new Object[]{i % 4, new AvgPair(i, 1)});
+    }
+    _input = new BlockListMultiStageOperator(OperatorTestUtil.getTracingContext(),
+        new RowHeapDataBlock(input, inputSchema, functions).asSerialized());
+    Map<String, String> options = new HashMap<>(spillOptions(2));
+    options.put(QueryOptionKey.NUM_GROUPS_LIMIT, "2");
+    options.put(QueryOptionKey.ERROR_ON_NUM_GROUPS_LIMIT, "false");
+    RexExpression.FunctionCall avg =
+        new RexExpression.FunctionCall(DOUBLE, SqlKind.AVG.name(), List.of(new RexExpression.InputRef(1)));
+    AggregateOperator operator =
+        getOperator(resultSchema, List.of(avg), List.of(-1), List.of(0), AggType.FINAL, options);
+
+    List<Object[]> rows = drainRows(operator);
+
+    assertEquals(rows.size(), 2);
+    for (Object[] row : rows) {
+      // Each key occurs at offsets 0, 4, ..., 2044 from its first occurrence.
+      assertEquals(row[1], (int) row[0] + 1022.0);
+    }
+  }
+
+  @Test
+  public void testSpillRestoresMoreThanTheDefaultGroupLimit()
+      throws IOException {
+    DataSchema schema = new DataSchema(new String[]{"group"}, new ColumnDataType[]{INT});
+    int groups = Server.DEFAULT_QUERY_EXECUTOR_NUM_GROUPS_LIMIT + 1;
+    BlockListMultiStageOperator.Builder input = new BlockListMultiStageOperator.Builder(schema);
+    for (int group = 0; group < groups; group++) {
+      input.addRow(group);
+    }
+    _input = input.buildWithEos();
+    Map<String, String> options = new HashMap<>(spillOptions(1));
+    options.put(QueryOptionKey.MSE_AGGREGATION_SPILL_MAX_MEMORY_BYTES, "1048576");
+    AggregateOperator operator =
+        getOperator(schema, List.of(), List.of(), List.of(0), PlanNode.NodeHint.EMPTY, options);
+
+    assertEquals(drainRows(operator).size(), groups);
+    assertTrue(operator.copyStatMaps().getLong(AggregateOperator.StatKey.SPILL_COUNT) > 0);
+    assertFalse(operator.copyStatMaps().getBoolean(AggregateOperator.StatKey.NUM_GROUPS_LIMIT_REACHED));
+    assertEquals(spillDirectoryCount(), 0L);
+  }
+
+  @DataProvider(name = "spillCleanupActions")
+  public Object[][] spillCleanupActions() {
+    return new Object[][]{{"close"}, {"cancel"}, {"earlyTerminate"}};
+  }
+
+  @Test
+  public void testEarlyTerminationBeforeInputDoesNotAggregate()
+      throws IOException {
+    AggregateOperator operator = createSpillingSumOperator(false);
+
+    operator.earlyTerminate();
+
+    assertFalse(operator.hasBufferedState());
+    assertTrue(operator.nextBlock().isSuccess());
+    assertEquals(spillDirectoryCount(), 0L);
+  }
+
+  @Test(dataProvider = "spillCleanupActions")
+  public void testSpillCleanupOnTerminalAction(String action)
+      throws IOException {
+    AggregateOperator operator = createSpillingSumOperator(false);
+    assertTrue(operator.nextBlock().isData());
+    assertEquals(spillDirectoryCount(), 1L);
+
+    switch (action) {
+      case "close":
+        operator.close();
+        break;
+      case "cancel":
+        operator.cancel(new RuntimeException("cancelled"));
+        break;
+      case "earlyTerminate":
+        operator.earlyTerminate();
+        break;
+      default:
+        throw new IllegalArgumentException("Unsupported cleanup action: " + action);
+    }
+
+    assertEquals(spillDirectoryCount(), 0L);
+    assertFalse(operator.hasBufferedState(), "Terminal actions should release aggregation buffers");
+  }
+
+  @Test
+  public void testSpillCleanupOnUpstreamError()
+      throws IOException {
+    AggregateOperator operator = createSpillingSumOperator(true);
+
+    MseBlock block = operator.nextBlock();
+
+    assertTrue(block.isError());
+    assertFalse(operator.hasBufferedState(), "Upstream errors should release aggregation buffers immediately");
+    assertEquals(spillDirectoryCount(), 0L);
+  }
+
+  @DataProvider(name = "unsupportedSpillModes")
+  public Object[][] unsupportedSpillModes() {
+    return new Object[][]{
+        {"global", 1}, {"trim", 1}, {"leaf-final", 2}, {"server-disabled", 2}, {"no-budget", 2}, {"broker", 2}
+    };
+  }
+
+  @Test(dataProvider = "unsupportedSpillModes")
+  public void testSpillDisabledForUnsupportedModes(String mode, int expectedRows)
+      throws IOException {
+    DataSchema inputSchema = new DataSchema(new String[]{"group", "arg"}, new ColumnDataType[]{INT, DOUBLE});
+    _input = new BlockListMultiStageOperator.Builder(inputSchema).addRow(1, 1.0).addRow(2, 2.0).buildWithEos();
+    boolean global = mode.equals("global");
+    DataSchema resultSchema = global
+        ? new DataSchema(new String[]{"sum"}, new ColumnDataType[]{DOUBLE})
+        : new DataSchema(new String[]{"group", "sum"}, new ColumnDataType[]{INT, DOUBLE});
+    Map<String, String> options = new HashMap<>(spillOptions(2));
+    options.put(QueryOptionKey.MSE_AGGREGATION_SPILL_ENABLED, Boolean.toString(!mode.equals("server-disabled")));
+    if (mode.equals("no-budget")) {
+      options.remove(QueryOptionKey.MSE_AGGREGATION_SPILL_MAX_MEMORY_BYTES);
+    }
+    AggregateNode node = new AggregateNode(-1, resultSchema, PlanNode.NodeHint.EMPTY, List.of(),
+        List.of(getSum(new RexExpression.InputRef(1))), List.of(-1), global ? List.of() : List.of(0), AggType.DIRECT,
+        mode.equals("leaf-final"), null, mode.equals("trim") ? 1 : 0);
+    int stageId = mode.equals("broker") ? 0 : 1;
+    AggregateOperator operator = new AggregateOperator(OperatorTestUtil.getContext(options, stageId), _input, node);
+
+    assertEquals(drainRows(operator).size(), expectedRows);
+    assertEquals(operator.copyStatMaps().getLong(AggregateOperator.StatKey.SPILL_COUNT), 0);
+    assertEquals(spillDirectoryCount(), 0L);
+  }
+
+  @Test(expectedExceptions = IllegalArgumentException.class)
+  public void testSpillRejectsZeroGroupLimitHint() {
+    DataSchema schema = new DataSchema(new String[]{"group"}, new ColumnDataType[]{INT});
+    PlanNode.NodeHint hint = new PlanNode.NodeHint(Map.of(PinotHintOptions.AGGREGATE_HINT_OPTIONS,
+        Map.of(PinotHintOptions.AggregateOptions.NUM_GROUPS_LIMIT, "0")));
+    getOperator(schema, List.of(), List.of(), List.of(0), hint, spillOptions(2));
+  }
+
+  @Test
+  public void testDisabledSpillStatsCanBeReadByLegacyNode()
+      throws Exception {
+    DataSchema inputSchema = new DataSchema(new String[]{"group"}, new ColumnDataType[]{INT});
+    _input = new BlockListMultiStageOperator.Builder(inputSchema)
+        .addRow(1)
+        .addRow(2)
+        .buildWithEos();
+    AggregateOperator operator =
+        getOperator(inputSchema, List.of(), List.of(), List.of(0), PlanNode.NodeHint.EMPTY,
+            Map.of(QueryOptionKey.MSE_AGGREGATION_SPILL_ENABLED, "false"));
+    drainRows(operator);
+    StatMap<AggregateOperator.StatKey> statMap =
+        OperatorTestUtil.getStatMap(AggregateOperator.StatKey.class, operator.calculateStats());
+    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    statMap.serialize(new DataOutputStream(bytes));
+
+    StatMap<LegacyAggregateStatKey> legacyStatMap =
+        StatMap.deserialize(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())),
+            LegacyAggregateStatKey.class);
+
+    assertEquals(legacyStatMap.getLong(LegacyAggregateStatKey.NUM_GROUPS), 2);
+  }
+
+  @Test
+  public void testSpillRoundTripsAnyValueIntermediateResult() {
+    RexExpression.FunctionCall anyValue =
+        new RexExpression.FunctionCall(INT, SqlKind.ANY_VALUE.name(), List.of(new RexExpression.InputRef(1)));
+    DataSchema intermediateSchema =
+        new DataSchema(new String[]{"group", "anyValue"}, new ColumnDataType[]{INT, INT});
+    _input = new BlockListMultiStageOperator.Builder(intermediateSchema)
+        .addRow(1, 10)
+        .finishBlock()
+        .addRow(1, 20)
+        .buildWithEos();
+    AggregateOperator operator =
+        getOperator(intermediateSchema, List.of(anyValue), List.of(-1), List.of(0), AggType.INTERMEDIATE,
+            spillOptions(2));
+
+    List<Object[]> rows = drainRows(operator);
+    assertEquals(rows.size(), 1);
+    assertEquals(rows.get(0), new Object[]{1, 10});
+  }
+
+  @DataProvider(name = "binaryAnyValueModes")
+  public Object[][] binaryAnyValueModes() {
+    return new Object[][]{
+        {BYTES, AggType.DIRECT},
+        {BYTES, AggType.INTERMEDIATE},
+        {UUID, AggType.DIRECT},
+        {UUID, AggType.INTERMEDIATE}
+    };
+  }
+
+  @Test(dataProvider = "binaryAnyValueModes")
+  public void testSpillRoundTripsBinaryAnyValue(ColumnDataType dataType, AggType aggType) {
+    RexExpression.FunctionCall anyValue =
+        new RexExpression.FunctionCall(dataType, SqlKind.ANY_VALUE.name(), List.of(new RexExpression.InputRef(1)));
+    DataSchema schema = new DataSchema(new String[]{"group", "anyValue"}, new ColumnDataType[]{INT, dataType});
+    ByteArray firstValue = new ByteArray(new byte[16]);
+    ByteArray secondValue = new ByteArray(new byte[]{
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+    });
+    _input = new BlockListMultiStageOperator.Builder(schema)
+        .addRow(1, firstValue)
+        .finishBlock()
+        .addRow(1, secondValue)
+        .buildWithEos();
+    AggregateOperator operator =
+        getOperator(schema, List.of(anyValue), List.of(-1), List.of(0), aggType, spillOptions(2));
+
+    List<Object[]> rows = drainRows(operator);
+    assertEquals(rows.size(), 1);
+    assertEquals(rows.get(0), new Object[]{1, firstValue});
   }
 
   @Test
@@ -755,16 +1209,104 @@ public class AggregateOperatorTest {
     return new RexExpression.FunctionCall(ColumnDataType.INT, SqlKind.SUM.name(), List.of(arg));
   }
 
+  private static List<MseBlock.Data> drainDataBlocks(AggregateOperator operator) {
+    List<MseBlock.Data> blocks = new ArrayList<>();
+    MseBlock block = operator.nextBlock();
+    while (block.isData()) {
+      blocks.add((MseBlock.Data) block);
+      block = operator.nextBlock();
+    }
+    assertTrue(block.isSuccess());
+    return blocks;
+  }
+
+  private static List<Object[]> drainRows(AggregateOperator operator) {
+    List<Object[]> rows = new ArrayList<>();
+    for (MseBlock.Data block : drainDataBlocks(operator)) {
+      rows.addAll(block.asRowHeap().getRows());
+    }
+    return rows;
+  }
+
+  private AggregateOperator createSpillingSumOperator(boolean error) {
+    DataSchema inputSchema = new DataSchema(new String[]{"group", "arg"}, new ColumnDataType[]{INT, DOUBLE});
+    BlockListMultiStageOperator.Builder inputBuilder = new BlockListMultiStageOperator.Builder(inputSchema)
+        .addRow(1, 1.0)
+        .finishBlock()
+        .addRow(2, 2.0);
+    _input = error
+        ? inputBuilder.buildWithError(ErrorMseBlock.fromException(new RuntimeException("upstream failure")))
+        : inputBuilder.buildWithEos();
+    DataSchema resultSchema = new DataSchema(new String[]{"group", "sum"}, new ColumnDataType[]{INT, DOUBLE});
+    return getOperator(resultSchema, List.of(getSum(new RexExpression.InputRef(1))), List.of(-1), List.of(0),
+        PlanNode.NodeHint.EMPTY, spillOptions(2));
+  }
+
+  private long spillDirectoryCount()
+      throws IOException {
+    try (var entries = Files.list(_spillRoot)) {
+      return entries.count();
+    }
+  }
+
+  private Map<String, String> spillOptions(int partitions) {
+    return Map.of(QueryOptionKey.MSE_AGGREGATION_SPILL_ENABLED, "true",
+        QueryOptionKey.MSE_AGGREGATION_SPILL_MAX_MEMORY_BYTES, "1",
+        QueryOptionKey.MSE_AGGREGATION_SPILL_PARTITIONS, Integer.toString(partitions),
+        QueryOptionKey.MSE_AGGREGATION_SPILL_DIR, _spillRoot.toString(),
+        QueryOptionKey.MSE_AGGREGATION_SPILL_MAX_DISK_BYTES, "1073741824");
+  }
+
   private AggregateOperator getOperator(DataSchema resultSchema, List<RexExpression.FunctionCall> aggCalls,
       List<Integer> filterArgs, List<Integer> groupKeys, PlanNode.NodeHint nodeHint,
       Map<String, String> opChainMetadata) {
-    return new AggregateOperator(OperatorTestUtil.getContext(opChainMetadata), _input,
-        new AggregateNode(-1, resultSchema, nodeHint, List.of(), aggCalls, filterArgs, groupKeys, AggType.DIRECT,
-            false, null, 0));
+    return getOperator(resultSchema, aggCalls, filterArgs, groupKeys, AggType.DIRECT, nodeHint, opChainMetadata);
+  }
+
+  private AggregateOperator getOperator(DataSchema resultSchema, List<RexExpression.FunctionCall> aggCalls,
+      List<Integer> filterArgs, List<Integer> groupKeys, AggType aggType, Map<String, String> opChainMetadata) {
+    return getOperator(resultSchema, aggCalls, filterArgs, groupKeys, aggType, PlanNode.NodeHint.EMPTY,
+        opChainMetadata);
+  }
+
+  private AggregateOperator getOperator(DataSchema resultSchema, List<RexExpression.FunctionCall> aggCalls,
+      List<Integer> filterArgs, List<Integer> groupKeys, AggType aggType, PlanNode.NodeHint nodeHint,
+      Map<String, String> opChainMetadata) {
+    int stageId = opChainMetadata.containsKey(QueryOptionKey.MSE_AGGREGATION_SPILL_MAX_MEMORY_BYTES) ? 1 : 0;
+    return new AggregateOperator(OperatorTestUtil.getContext(opChainMetadata, stageId), _input,
+        new AggregateNode(-1, resultSchema, nodeHint, List.of(), aggCalls, filterArgs, groupKeys, aggType, false, null,
+            0));
   }
 
   private AggregateOperator getOperator(DataSchema resultSchema, List<RexExpression.FunctionCall> aggCalls,
       List<Integer> filterArgs, List<Integer> groupKeys) {
     return getOperator(resultSchema, aggCalls, filterArgs, groupKeys, PlanNode.NodeHint.EMPTY, Map.of());
+  }
+
+  private enum LegacyAggregateStatKey implements StatMap.Key {
+    EXECUTION_TIME_MS(StatMap.Type.LONG),
+    EMITTED_ROWS(StatMap.Type.LONG),
+    GROUPS_TRIMMED(StatMap.Type.BOOLEAN),
+    NUM_GROUPS_LIMIT_REACHED(StatMap.Type.BOOLEAN),
+    NUM_GROUPS_WARNING_LIMIT_REACHED(StatMap.Type.BOOLEAN),
+    NUM_GROUPS(StatMap.Type.LONG) {
+      @Override
+      public long merge(long value1, long value2) {
+        return Math.max(value1, value2);
+      }
+    },
+    ALLOCATED_MEMORY_BYTES(StatMap.Type.LONG),
+    GC_TIME_MS(StatMap.Type.LONG);
+
+    private final StatMap.Type _type;
+
+    LegacyAggregateStatKey(StatMap.Type type) {
+      _type = type;
+    }
+
+    @Override
+    public StatMap.Type getType() {
+      return _type;
+    }
   }
 }

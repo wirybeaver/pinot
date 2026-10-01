@@ -189,7 +189,9 @@ public class MultistageGroupByExecutor {
       if (aggregateOptions != null) {
         String numGroupsLimitStr = aggregateOptions.get(PinotHintOptions.AggregateOptions.NUM_GROUPS_LIMIT);
         if (numGroupsLimitStr != null) {
-          return Integer.parseInt(numGroupsLimitStr);
+          int numGroupsLimit = Integer.parseInt(numGroupsLimitStr);
+          Preconditions.checkArgument(numGroupsLimit > 0, "num_groups_limit must be positive, got: %s", numGroupsLimit);
+          return numGroupsLimit;
         }
       }
     }
@@ -256,6 +258,18 @@ public class MultistageGroupByExecutor {
       processAggregate(block);
     } else {
       processMerge(block, false);
+    }
+  }
+
+  /// Process a bounded input batch without materializing a serialized block's intermediate states.
+  void processBlockRange(MseBlock.Data block, int start, int end) {
+    if (!block.isRowHeap() && _aggType.isInputIntermediateFormat()) {
+      processMerge(block, false, start, RoaringBitmap.bitmapOfRange(start, end));
+    } else {
+      List<Object[]> rows = block.isRowHeap()
+          ? block.asRowHeap().getRows().subList(start, end)
+          : DataBlockExtractUtils.extractRows(block.asSerialized().getDataBlock(), start, end);
+      processBlock(new RowHeapDataBlock(rows, block.getDataSchema()));
     }
   }
 
@@ -585,7 +599,13 @@ public class MultistageGroupByExecutor {
   }
 
   private void processMerge(MseBlock.Data block, boolean fromSpill) {
-    int[] groupByKeys = generateGroupByKeys(block);
+    processMerge(block, fromSpill, 0, null);
+  }
+
+  private void processMerge(MseBlock.Data block, boolean fromSpill, int start, @Nullable RoaringBitmap range) {
+    int[] groupByKeys = range == null
+        ? generateGroupByKeys(block)
+        : generateGroupByKeys(block, range.getCardinality(), range);
     int numFunctions = _aggFunctions.length;
     Object[][] intermediateResults = new Object[numFunctions][];
     // Serialized custom object intermediate results are merged straight from the data block (see mergeSerialized).
@@ -598,6 +618,9 @@ public class MultistageGroupByExecutor {
       }
       if (serializedResults[i] != null) {
         serializedResultColIds[i] = colId;
+      } else if (range != null) {
+        intermediateResults[i] =
+            DataBlockExtractUtils.extractKey(block.asSerialized().getDataBlock(), colId, groupByKeys.length, range);
       } else {
         intermediateResults[i] = AggregateOperator.getIntermediateResults(_aggFunctions[i], block, colId);
       }
@@ -638,7 +661,7 @@ public class MultistageGroupByExecutor {
           DataBlock serialized = serializedResults[j];
           mergedResults[j] = serialized != null
               ? AggregationFunctionUtils.mergeSerialized(_aggFunctions[j], mergedResults[j],
-                  serialized.getCustomObject(i, serializedResultColIds[j]))
+                  serialized.getCustomObject(start + i, serializedResultColIds[j]))
               : AggregationFunctionUtils.merge(_aggFunctions[j], mergedResults[j], intermediateResults[j][i]);
         }
       }
