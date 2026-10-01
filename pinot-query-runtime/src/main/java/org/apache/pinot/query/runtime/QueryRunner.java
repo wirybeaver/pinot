@@ -21,6 +21,7 @@ package org.apache.pinot.query.runtime;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import io.grpc.stub.StreamObserver;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -55,6 +56,7 @@ import org.apache.pinot.query.routing.WorkerMetadata;
 import org.apache.pinot.query.runtime.blocks.ErrorMseBlock;
 import org.apache.pinot.query.runtime.executor.OpChainCompletionListener;
 import org.apache.pinot.query.runtime.executor.OpChainSchedulerService;
+import org.apache.pinot.query.runtime.operator.AggregationSpillManager;
 import org.apache.pinot.query.runtime.operator.ExplainableOperator;
 import org.apache.pinot.query.runtime.operator.MultiStageOperator;
 import org.apache.pinot.query.runtime.operator.OpChain;
@@ -111,6 +113,9 @@ public class QueryRunner {
   private Integer _numGroupsWarningLimit;
   @Nullable
   private Integer _mseMinGroupTrimSize;
+  private boolean _mseAggregationSpillEnabled;
+  private Path _aggregationSpillDir;
+  private long _aggregationSpillMaxDiskBytes;
 
   @Nullable
   private Integer _maxInitialResultHolderCapacity;
@@ -161,6 +166,12 @@ public class QueryRunner {
 
     String mseMinGroupTrimSizeStr = serverConf.getProperty(Server.CONFIG_OF_MSE_MIN_GROUP_TRIM_SIZE);
     _mseMinGroupTrimSize = mseMinGroupTrimSizeStr != null ? Integer.parseInt(mseMinGroupTrimSizeStr) : null;
+
+    initAggregationSpillConfig(serverConf);
+    if (_mseAggregationSpillEnabled) {
+      _aggregationSpillDir = _aggregationSpillDir.resolve(instanceId != null ? instanceId : hostname + "-" + port);
+      AggregationSpillManager.cleanOrphanedSpillFiles(_aggregationSpillDir);
+    }
 
     String maxInitialGroupHolderCapacity =
         serverConf.getProperty(Server.CONFIG_OF_QUERY_EXECUTOR_MAX_INITIAL_RESULT_HOLDER_CAPACITY);
@@ -472,8 +483,13 @@ public class QueryRunner {
     if (_numGroupsWarningLimit != null) {
       opChainMetadata.put(QueryOptionKey.NUM_GROUPS_WARNING_LIMIT, Integer.toString(_numGroupsWarningLimit));
     }
-    // Keep production spill disabled until the server-owned configuration is wired in.
-    opChainMetadata.put(QueryOptionKey.MSE_AGGREGATION_SPILL_ENABLED, "false");
+    opChainMetadata.put(QueryOptionKey.MSE_AGGREGATION_SPILL_ENABLED,
+        Boolean.toString(_mseAggregationSpillEnabled));
+    if (_mseAggregationSpillEnabled) {
+      opChainMetadata.put(QueryOptionKey.MSE_AGGREGATION_SPILL_DIR, _aggregationSpillDir.toString());
+      opChainMetadata.put(QueryOptionKey.MSE_AGGREGATION_SPILL_MAX_DISK_BYTES,
+          Long.toString(_aggregationSpillMaxDiskBytes));
+    }
     // 4. add all overrides from config if anything is still empty.
     Integer numGroupsLimit = QueryOptionsUtils.getNumGroupsLimit(opChainMetadata);
     if (numGroupsLimit == null) {
@@ -551,6 +567,24 @@ public class QueryRunner {
     }
 
     return opChainMetadata;
+  }
+
+  @VisibleForTesting
+  void initAggregationSpillConfig(PinotConfiguration serverConf) {
+    _mseAggregationSpillEnabled = serverConf.getProperty(Server.CONFIG_OF_MSE_AGGREGATION_SPILL_ENABLED,
+        Server.DEFAULT_MSE_AGGREGATION_SPILL_ENABLED);
+    if (!_mseAggregationSpillEnabled) {
+      return;
+    }
+    String directory = serverConf.getProperty(Server.CONFIG_OF_MSE_AGGREGATION_SPILL_DIR);
+    _aggregationSpillDir = directory != null
+        ? Path.of(directory)
+        : Path.of(serverConf.getProperty(Server.CONFIG_OF_INSTANCE_DATA_DIR, Server.DEFAULT_INSTANCE_DATA_DIR),
+            "aggregation-spill");
+    _aggregationSpillMaxDiskBytes = serverConf.getProperty(Server.CONFIG_OF_MSE_AGGREGATION_SPILL_MAX_DISK_BYTES,
+        Server.DEFAULT_MSE_AGGREGATION_SPILL_MAX_DISK_BYTES);
+    Preconditions.checkArgument(_aggregationSpillMaxDiskBytes > 0, "%s must be positive, got: %s",
+        Server.CONFIG_OF_MSE_AGGREGATION_SPILL_MAX_DISK_BYTES, _aggregationSpillMaxDiskBytes);
   }
 
   public MailboxService getMailboxService() {

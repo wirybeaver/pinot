@@ -1936,6 +1936,16 @@ public class CommonConstants {
     public static final String CONFIG_OF_MSE_MIN_GROUP_TRIM_SIZE = MSE_CONFIG_PREFIX + ".min.group.trim.size";
     // Match the value of GroupByUtils.DEFAULT_MIN_NUM_GROUPS
     public static final int DEFAULT_MSE_MIN_GROUP_TRIM_SIZE = 5000;
+    // Keep spill disabled until all brokers and servers can decode the spill stats.
+    // Older readers do not recognize the new stat ordinals.
+    public static final String CONFIG_OF_MSE_AGGREGATION_SPILL_ENABLED =
+        MSE_CONFIG_PREFIX + ".aggregation.spill.enabled";
+    public static final boolean DEFAULT_MSE_AGGREGATION_SPILL_ENABLED = false;
+    public static final String CONFIG_OF_MSE_AGGREGATION_SPILL_DIR = MSE_CONFIG_PREFIX + ".aggregation.spill.dir";
+    // Shared by all aggregation spill files in this server JVM.
+    public static final String CONFIG_OF_MSE_AGGREGATION_SPILL_MAX_DISK_BYTES =
+        MSE_CONFIG_PREFIX + ".aggregation.spill.max.disk.bytes";
+    public static final long DEFAULT_MSE_AGGREGATION_SPILL_MAX_DISK_BYTES = 100L << 30;
     public static final int DEFAULT_MSE_AGGREGATION_SPILL_PARTITIONS = 8;
     public static final int MAX_MSE_AGGREGATION_SPILL_PARTITIONS = 64;
 
