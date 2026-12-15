@@ -37,11 +37,13 @@ import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.runtime.blocks.MseBlock;
 import org.apache.pinot.query.runtime.blocks.RowHeapDataBlock;
 import org.apache.pinot.segment.local.customobject.AvgPair;
+import org.apache.pinot.spi.utils.ByteArray;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
@@ -129,6 +131,21 @@ public class MultistageGroupByExecutorTest {
     assertEquals(rows.size(), 2);
     assertEquals(rows.get(0), new Object[]{new int[]{1, 2}, null, 4L});
     assertEquals(rows.get(1), new Object[]{new int[]{3}, "x", 2L});
+  }
+
+  @Test
+  public void testByteBudgetCountsRepeatedKeyOnce() {
+    DataSchema schema = new DataSchema(new String[]{"key"}, new ColumnDataType[]{ColumnDataType.BYTES});
+    MultistageGroupByExecutor executor = new MultistageGroupByExecutor(new int[]{0}, new int[0],
+        new AggregationFunction[0], new int[0], -1, AggType.DIRECT, false, schema, Map.of(), PlanNode.NodeHint.EMPTY,
+        Integer.MAX_VALUE, 24 * 1024);
+    ByteArray key = new ByteArray(new byte[16 * 1024]);
+    executor.processBlock(OperatorTestUtil.block(schema, new Object[]{key}));
+    assertFalse(executor.shouldSpill());
+    executor.processBlock(OperatorTestUtil.block(schema, new Object[]{key}));
+    assertFalse(executor.shouldSpill());
+    executor.processBlock(OperatorTestUtil.block(schema, new Object[]{new ByteArray(new byte[15 * 1024])}));
+    assertTrue(executor.shouldSpill());
   }
 
   private static AggregationFunction<?, ?>[] stateFunctions() {

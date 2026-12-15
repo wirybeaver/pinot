@@ -23,6 +23,9 @@ import com.clearspring.analytics.stream.cardinality.HyperLogLog;
 import com.clearspring.analytics.stream.cardinality.HyperLogLogPlus;
 import com.dynatrace.hash4j.distinctcount.UltraLogLog;
 import com.google.common.base.Preconditions;
+import it.unimi.dsi.fastutil.Hash;
+import it.unimi.dsi.fastutil.HashCommon;
+import it.unimi.dsi.fastutil.doubles.DoubleArrayList;
 import it.unimi.dsi.fastutil.doubles.DoubleOpenHashSet;
 import it.unimi.dsi.fastutil.floats.FloatOpenHashSet;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
@@ -84,6 +87,39 @@ import org.roaringbitmap.RoaringBitmap;
 public class AggregationFunctionUtils {
 
   private AggregationFunctionUtils() {
+  }
+
+  /// Approximate retained size of a group key or aggregate state. Assume 16-byte headers and 8-byte references.
+  /// Use backing capacity where available. Avoid walking collections or serializing states on the query path.
+  public static long estimateRetainedBytes(@Nullable Object value) {
+    return switch (value) {
+      case null -> 0L;
+      case String s -> 40L + (long) Character.BYTES * s.length();
+      case ByteArray bytes -> 32L + bytes.length();
+      case byte[] bytes -> 16L + bytes.length;
+      case int[] a -> 16L + (long) Integer.BYTES * a.length;
+      case float[] a -> 16L + (long) Float.BYTES * a.length;
+      case long[] a -> 16L + (long) Long.BYTES * a.length;
+      case double[] a -> 16L + (long) Double.BYTES * a.length;
+      case Object[] values -> {
+        long bytes = 16L + 8L * values.length;
+        for (Object element : values) {
+          bytes += estimateRetainedBytes(element);
+        }
+        yield bytes;
+      }
+      case DoubleArrayList list -> 24L + estimateRetainedBytes(list.elements());
+      case Set<?> set -> {
+        int slots = HashCommon.arraySize(Math.max(Hash.DEFAULT_INITIAL_SIZE, set.size()), Hash.DEFAULT_LOAD_FACTOR);
+        int width = set instanceof IntOpenHashSet || set instanceof FloatOpenHashSet ? Integer.BYTES : Long.BYTES;
+        yield 64L + (long) slots * width;
+      }
+      case HyperLogLog hll -> 48L + hll.sizeof();
+      case HyperLogLogPlus hll -> 48L + hll.sizeof();
+      case RoaringBitmap bitmap -> 32L + bitmap.getLongSizeInBytes();
+      case Number number -> 24L;
+      default -> 32L;
+    };
   }
 
   /// (For Star-Tree) Resolves the [AggregationFunctionColumnPair] stored by a regular star-tree, or by a null-aware
