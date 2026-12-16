@@ -19,7 +19,9 @@
 package org.apache.pinot.query.runtime;
 
 import java.util.Map;
+import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
+import org.apache.pinot.spi.utils.CommonConstants.Server;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
@@ -31,8 +33,28 @@ public class QueryRunnerMetadataTest {
   public void testServerSpillGateOverridesUserMetadata() {
     Map<String, String> untrusted = Map.of(QueryOptionKey.MSE_AGGREGATION_SPILL_ENABLED, "true");
     QueryRunner queryRunner = new QueryRunner();
+    queryRunner.initAggregationSpillConfig(new PinotConfiguration());
     Map<String, String> metadata = queryRunner.consolidateMetadata(untrusted, untrusted);
 
     assertEquals(metadata.get(QueryOptionKey.MSE_AGGREGATION_SPILL_ENABLED), "false");
+  }
+
+  @Test
+  public void testSpillLocationAndDiskBudgetAreServerOwned() {
+    QueryRunner queryRunner = new QueryRunner();
+    queryRunner.initAggregationSpillConfig(new PinotConfiguration(Map.of(
+        Server.CONFIG_OF_MSE_AGGREGATION_SPILL_ENABLED, true,
+        Server.CONFIG_OF_MSE_AGGREGATION_SPILL_DIR, "/srv/pinot-spill",
+        Server.CONFIG_OF_MSE_AGGREGATION_SPILL_MAX_DISK_BYTES, 1024)));
+    Map<String, String> untrusted = Map.of(
+        QueryOptionKey.MSE_AGGREGATION_SPILL_ENABLED, "false",
+        QueryOptionKey.MSE_AGGREGATION_SPILL_DIR, "/tmp/untrusted",
+        QueryOptionKey.MSE_AGGREGATION_SPILL_MAX_DISK_BYTES, "100000");
+
+    Map<String, String> metadata = queryRunner.consolidateMetadata(untrusted, untrusted);
+
+    assertEquals(metadata.get(QueryOptionKey.MSE_AGGREGATION_SPILL_ENABLED), "true");
+    assertEquals(metadata.get(QueryOptionKey.MSE_AGGREGATION_SPILL_DIR), "/srv/pinot-spill");
+    assertEquals(metadata.get(QueryOptionKey.MSE_AGGREGATION_SPILL_MAX_DISK_BYTES), "1024");
   }
 }
