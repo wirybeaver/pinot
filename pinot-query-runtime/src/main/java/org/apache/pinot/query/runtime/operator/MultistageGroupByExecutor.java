@@ -113,6 +113,14 @@ public class MultistageGroupByExecutor {
   public MultistageGroupByExecutor(int[] groupKeyIds, int[] mvKeyIndexes, AggregationFunction[] aggFunctions,
       int[] filterArgIds, int maxFilterArgId, AggType aggType, boolean leafReturnFinalResult, DataSchema resultSchema,
       Map<String, String> opChainMetadata, @Nullable PlanNode.NodeHint nodeHint) {
+    this(groupKeyIds, mvKeyIndexes, aggFunctions, filterArgIds, maxFilterArgId, aggType, leafReturnFinalResult,
+        resultSchema, opChainMetadata, nodeHint,
+        getNumGroupsLimit(opChainMetadata, nodeHint, Server.DEFAULT_QUERY_EXECUTOR_NUM_GROUPS_LIMIT), 0);
+  }
+
+  MultistageGroupByExecutor(int[] groupKeyIds, int[] mvKeyIndexes, AggregationFunction[] aggFunctions,
+      int[] filterArgIds, int maxFilterArgId, AggType aggType, boolean leafReturnFinalResult, DataSchema resultSchema,
+      Map<String, String> opChainMetadata, @Nullable PlanNode.NodeHint nodeHint, int tableLimit, long spillMaxBytes) {
     _groupKeyIds = groupKeyIds;
     if (mvKeyIndexes.length == 0) {
       _isMvKey = null;
@@ -133,9 +141,15 @@ public class MultistageGroupByExecutor {
     _leafReturnFinalResult = leafReturnFinalResult;
     _resultSchema = resultSchema;
 
-    int maxInitialResultHolderCapacity = getResolvedMaxInitialResultHolderCapacity(opChainMetadata, nodeHint);
-
-    _numGroupsLimit = getNumGroupsLimit(opChainMetadata, nodeHint);
+    _numGroupsLimit = tableLimit;
+    int maxInitialResultHolderCapacity =
+        Math.min(getResolvedMaxInitialResultHolderCapacity(opChainMetadata, nodeHint), _numGroupsLimit);
+    if (spillMaxBytes > 0) {
+      // Leave room for keys and aggregate states when preallocating a table with a small budget.
+      long estimatedGroups = spillMaxBytes / (32L + 8L * aggFunctions.length);
+      maxInitialResultHolderCapacity =
+          (int) Math.min(maxInitialResultHolderCapacity, Math.max(1L, estimatedGroups / 2));
+    }
     _numGroupsWarningLimit = getNumGroupsWarningLimit(opChainMetadata);
 
     // By default, we compute all groups for SQL compliant results. However, we allow overriding this behavior via
@@ -155,12 +169,21 @@ public class MultistageGroupByExecutor {
       _aggregateResultHolders = null;
     }
 
-    _groupIdGenerator =
-        GroupIdGeneratorFactory.getGroupIdGenerator(_resultSchema.getStoredColumnDataTypes(), groupKeyIds.length,
-            _numGroupsLimit, maxInitialResultHolderCapacity);
+    GroupIdGenerator generator = GroupIdGeneratorFactory.getGroupIdGenerator(_resultSchema.getStoredColumnDataTypes(),
+        groupKeyIds.length, _numGroupsLimit, maxInitialResultHolderCapacity);
+    _groupIdGenerator = spillMaxBytes > 0
+        ? new SpillMemoryTracker(generator, spillMaxBytes, maxInitialResultHolderCapacity, aggFunctions,
+            _aggregateResultHolders, _mergeResultHolder)
+        : generator;
   }
 
-  private int getNumGroupsLimit(Map<String, String> opChainMetadata, @Nullable PlanNode.NodeHint nodeHint) {
+  /// Finish accounting after each batch and check the estimated byte budget.
+  boolean shouldSpill() {
+    return _groupIdGenerator instanceof SpillMemoryTracker tracker && tracker.finishBatch();
+  }
+
+  static int getNumGroupsLimit(Map<String, String> opChainMetadata, @Nullable PlanNode.NodeHint nodeHint,
+      int defaultLimit) {
     if (nodeHint != null) {
       Map<String, String> aggregateOptions = nodeHint.getHintOptions().get(PinotHintOptions.AGGREGATE_HINT_OPTIONS);
       if (aggregateOptions != null) {
@@ -171,7 +194,7 @@ public class MultistageGroupByExecutor {
       }
     }
     Integer numGroupsLimit = QueryOptionsUtils.getNumGroupsLimit(opChainMetadata);
-    return numGroupsLimit != null ? numGroupsLimit : Server.DEFAULT_QUERY_EXECUTOR_NUM_GROUPS_LIMIT;
+    return numGroupsLimit != null ? numGroupsLimit : defaultLimit;
   }
 
   private int getNumGroupsWarningLimit(Map<String, String> opChainMetadata) {

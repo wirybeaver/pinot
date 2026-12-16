@@ -225,6 +225,13 @@ public interface AggregationFunction<IntermediateResult, FinalResult> {
     return merge(intermediateResult, incoming);
   }
 
+  /// Estimates heap bytes retained by one non-null group state. The input is the object held during aggregation
+  /// or merge, which can differ from the exported intermediate result. Exclude the holder itself. Implementations
+  /// with custom states can override this with a cheap estimate that does not mutate or serialize the state.
+  default long estimateGroupStateBytes(Object state) {
+    return AggregationFunctionUtils.estimateRetainedBytes(state);
+  }
+
   /// Returns the [ColumnDataType] of the intermediate result.
   ///
   /// This column data type is used for transferring data in data table.
