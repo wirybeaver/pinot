@@ -42,6 +42,11 @@ public final class DataBlockExtractUtils {
   }
 
   public static List<Object[]> extractRows(DataBlock dataBlock) {
+    return extractRows(dataBlock, 0, dataBlock.getNumberOfRows());
+  }
+
+  /// Decodes only the requested range so consumers can bound temporary row storage.
+  public static List<Object[]> extractRows(DataBlock dataBlock, int start, int end) {
     DataSchema dataSchema = dataBlock.getDataSchema();
     ColumnDataType[] storedTypes = dataSchema.getStoredColumnDataTypes();
     int numColumns = storedTypes.length;
@@ -49,9 +54,8 @@ public final class DataBlockExtractUtils {
     for (int colId = 0; colId < numColumns; colId++) {
       nullBitmaps[colId] = dataBlock.getNullRowIds(colId);
     }
-    int numRows = dataBlock.getNumberOfRows();
-    List<Object[]> rows = new ArrayList<>(numRows);
-    for (int rowId = 0; rowId < numRows; rowId++) {
+    List<Object[]> rows = new ArrayList<>(end - start);
+    for (int rowId = start; rowId < end; rowId++) {
       Object[] row = new Object[numColumns];
       for (int colId = 0; colId < numColumns; colId++) {
         RoaringBitmap nullBitmap = nullBitmaps[colId];

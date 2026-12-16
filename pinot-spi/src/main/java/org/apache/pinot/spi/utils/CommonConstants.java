@@ -1044,6 +1044,22 @@ public class CommonConstants {
         /// Flush threshold for streaming group-by on MSE leaf stages.
         public static final String STREAMING_GROUP_BY_FLUSH_THRESHOLD = "streamingGroupByFlushThreshold";
 
+        /// Soft budget in bytes for one keyed MSE input table. Spill requires both a positive budget and
+        /// the server gate. Without a query budget, aggregation stays in memory.
+        public static final String MSE_AGGREGATION_SPILL_MAX_MEMORY_BYTES =
+            "mseAggregationSpillMaxMemoryBytes";
+
+        /// Number of hash partitions used by MSE aggregation spilling. Must be between 1 and
+        /// [Server#MAX_MSE_AGGREGATION_SPILL_PARTITIONS].
+        public static final String MSE_AGGREGATION_SPILL_PARTITIONS = "mseAggregationSpillPartitions";
+
+        /// Internal metadata populated from the server-level MSE aggregation spill gate. Query-supplied values are
+        /// overwritten by the server.
+        public static final String MSE_AGGREGATION_SPILL_ENABLED = "mseAggregationSpillEnabled";
+        /// Internal server-owned metadata; query-supplied values are overwritten.
+        public static final String MSE_AGGREGATION_SPILL_DIR = "mseAggregationSpillDir";
+        public static final String MSE_AGGREGATION_SPILL_MAX_DISK_BYTES = "mseAggregationSpillMaxDiskBytes";
+
         /// Flush threshold for streaming distinct on MSE leaf stages. When positive, the leaf flushes its
         /// accumulated distinct values downstream once they reach this count and starts a fresh table, bounding
         /// server memory and pushing the residual de-duplication into the partitioned intermediate stage.
@@ -1920,6 +1936,7 @@ public class CommonConstants {
     public static final String CONFIG_OF_MSE_MIN_GROUP_TRIM_SIZE = MSE_CONFIG_PREFIX + ".min.group.trim.size";
     // Match the value of GroupByUtils.DEFAULT_MIN_NUM_GROUPS
     public static final int DEFAULT_MSE_MIN_GROUP_TRIM_SIZE = 5000;
+    public static final int DEFAULT_MSE_AGGREGATION_SPILL_PARTITIONS = 8;
     public static final int MAX_MSE_AGGREGATION_SPILL_PARTITIONS = 64;
 
     // TODO: Merge this with "mse"

@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.spi.config.table.FieldConfig;
+import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.OrderByGroupKeysRewriteMode;
 import org.apache.pinot.spi.utils.CommonConstants.Server.SortedSelectionMergeMode;
 import org.testng.annotations.DataProvider;
@@ -54,7 +55,8 @@ public class QueryOptionsUtilsTest {
       addAll(UNBOUNDED_INT_KEYS);
     }};
   private static final List<String> POSITIVE_LONG_KEYS =
-      List.of(TIMEOUT_MS, MAX_SERVER_RESPONSE_SIZE_BYTES, MAX_QUERY_RESPONSE_SIZE_BYTES);
+      List.of(TIMEOUT_MS, MAX_SERVER_RESPONSE_SIZE_BYTES, MAX_QUERY_RESPONSE_SIZE_BYTES,
+          MSE_AGGREGATION_SPILL_MAX_MEMORY_BYTES);
 
   @Test
   public void shouldParseSortedSelectionMergeMode() {
@@ -319,6 +321,17 @@ public class QueryOptionsUtilsTest {
   }
 
   @Test
+  public void testMSEAggregationSpillPartitions() {
+    int maxPartitions = CommonConstants.Server.MAX_MSE_AGGREGATION_SPILL_PARTITIONS;
+    assertEquals(QueryOptionsUtils.getMSEAggregationSpillPartitions(
+        Map.of(MSE_AGGREGATION_SPILL_PARTITIONS, Integer.toString(maxPartitions))), Integer.valueOf(maxPartitions));
+    for (int value : new int[]{0, maxPartitions + 1}) {
+      expectThrows(IllegalArgumentException.class, () -> QueryOptionsUtils.getMSEAggregationSpillPartitions(
+          Map.of(MSE_AGGREGATION_SPILL_PARTITIONS, Integer.toString(value))));
+    }
+  }
+
+  @Test
   public void testGetQueryHashWithValue() {
     Map<String, String> queryOptions = Map.of(QUERY_HASH, "abc123def456");
     String actualHash = QueryOptionsUtils.getQueryHash(queryOptions);
@@ -480,6 +493,8 @@ public class QueryOptionsUtilsTest {
         return QueryOptionsUtils.getTimeoutMs(map);
       case MAX_SERVER_RESPONSE_SIZE_BYTES:
         return QueryOptionsUtils.getMaxServerResponseSizeBytes(map);
+      case MSE_AGGREGATION_SPILL_MAX_MEMORY_BYTES:
+        return QueryOptionsUtils.getMSEAggregationSpillMaxMemoryBytes(map);
       case MAX_QUERY_RESPONSE_SIZE_BYTES:
         return QueryOptionsUtils.getMaxQueryResponseSizeBytes(map);
       default:
